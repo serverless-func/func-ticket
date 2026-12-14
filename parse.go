@@ -56,25 +56,27 @@ func parse(plainMail string) ([]Ticket, error) {
 	}
 	orderNo := orderNoMatch[1]
 	if orderType == "退票业务" || orderType == "用户退票" {
-		refundMatch := reRefund.FindStringSubmatch(plainMail)
-		if len(refundMatch) != 13 {
+		refunds := reRefund.FindAllStringSubmatch(plainMail, -1)
+		if len(refunds) == 0 {
 			return tickets, fmt.Errorf("退票业务车票信息查找异常")
 		}
-		var t Ticket
-		t.OrderNo = orderNo
-		t.Name = refundMatch[2]
-		t.DepartDate = refundMatch[3]
-		t.DepartTime = refundMatch[4]
-		t.FromStation = refundMatch[5]
-		t.ToStation = refundMatch[6]
-		t.TrainNo = refundMatch[7]
-		t.Seat = refundMatch[8]
-		t.SeatLevel = refundMatch[9]
-		t.Price = parsePrice(refundMatch[10])
-		t.IsRefund = true
-		t.RefundFee = parsePrice(refundMatch[11])
-		t.RefundPrice = parsePrice(refundMatch[12])
-		tickets = append(tickets, t)
+		for _, refundMatch := range refunds {
+			var t Ticket
+			t.OrderNo = orderNo
+			t.Name = refundMatch[2]
+			t.DepartDate = refundMatch[3]
+			t.DepartTime = refundMatch[4]
+			t.FromStation = refundMatch[5]
+			t.ToStation = refundMatch[6]
+			t.TrainNo = refundMatch[7]
+			t.Seat = refundMatch[8]
+			t.SeatLevel = refundMatch[9]
+			t.Price = parsePrice(refundMatch[10])
+			t.IsRefund = true
+			t.RefundFee = parsePrice(refundMatch[11])
+			t.RefundPrice = parsePrice(refundMatch[12])
+			tickets = append(tickets, t)
+		}
 	} else {
 		ticketMatch := reTicket.FindAllStringSubmatch(plainMail, -1)
 		if len(ticketMatch) == 0 {

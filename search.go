@@ -1,213 +1,180 @@
 package main
 
 import (
-	"bytes"
-	"encoding/base64"
 	"fmt"
-	"github.com/PuerkitoBio/goquery"
-	"github.com/emersion/go-imap"
-	"github.com/emersion/go-imap/client"
-	"golang.org/x/text/encoding/simplifiedchinese"
-	"golang.org/x/text/transform"
-	"io"
-	"log"
-	"mime"
-	"mime/multipart"
 	"net/mail"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/emersion/go-imap"
+	"github.com/emersion/go-imap/client"
 )
 
 const maxSearchDays = 30
 const filterSubject = "网上购票系统"
+const folder = "其他文件夹/邮件转移"
+
+var china = time.FixedZone("CST", 8*3600)
 
 func search(cfg searchConfig) ([]string, error) {
-	var mails []string
+	if cfg.Days < 1 {
+		return nil, fmt.Errorf("days must be positive")
+	}
 	c, err := client.DialTLS("imap.exmail.qq.com:993", nil)
 	if err != nil {
-		return mails, fmt.Errorf("dial imap server error: %s", err.Error())
+		return nil, fmt.Errorf("dial IMAP: %w", err)
 	}
-	log.Println("dial ...")
-	defer func() {
-		_ = c.Logout()
-	}()
-
-	if err := c.Login(cfg.Username, cfg.Password); err != nil {
-		return mails, fmt.Errorf("email login error: %s", err.Error())
+	c.Timeout = 45 * time.Second
+	defer c.Logout()
+	if err = c.Login(cfg.Username, cfg.Password); err != nil {
+		return nil, fmt.Errorf("login: %w", err)
 	}
-	log.Println("login ...")
-	_, err = c.Select("其他文件夹/邮件转移", true)
+	box, err := c.Select(folder, true)
 	if err != nil {
-		return mails, fmt.Errorf("open inbox error: %s", err.Error())
+		return nil, fmt.Errorf("select folder: %w", err)
 	}
-	log.Println("select folder ...")
-	var allUID []uint32
-	// cfg.Days 按 maxSearchDays 分组查询
-	splitDays(cfg.Days, time.Now(), func(start, end time.Time, index int) {
-		uidList := searchTimeRage(c, start, end)
-		allUID = append(allUID, uidList...)
-	})
-	log.Println("search by time done")
-	if len(allUID) == 0 {
-		log.Println("no new message")
-		return mails, nil
+	return readMailbox(c, box, cfg, time.Now())
+}
+
+type mailbox interface {
+	UidSearch(*imap.SearchCriteria) ([]uint32, error)
+	UidFetch(*imap.SeqSet, []imap.FetchItem, chan *imap.Message) error
+}
+
+// IMAP BEFORE 不含截止日。今天计作第一天，所有分段均为左闭右开。
+func readMailbox(c mailbox, box *imap.MailboxStatus, cfg searchConfig, now time.Time) ([]string, error) {
+	y, m, d := now.In(china).Date()
+	end := time.Date(y, m, d+1, 0, 0, 0, 0, china)
+	seen := map[uint32]bool{}
+	var matched []uint32
+	subject := subjectSection()
+	for left := cfg.Days; left > 0; {
+		n := min(left, maxSearchDays)
+		start := end.AddDate(0, 0, -n)
+		filter := imap.NewSearchCriteria()
+		filter.Since, filter.Before = start, end
+		var ids []uint32
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			ids, err = c.UidSearch(filter)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("search %s: %w", start.Format(time.DateOnly), err)
+		}
+		var fresh []uint32
+		for _, id := range ids {
+			if id != 0 && !seen[id] {
+				seen[id] = true
+				fresh = append(fresh, id)
+			}
+		}
+		for batch := range slices.Chunk(fresh, 200) {
+			err = fetch(c, batch, subject.FetchItem(), func(msg *imap.Message) error {
+				r := msg.GetBody(subject)
+				if r == nil {
+					return fmt.Errorf("missing subject header")
+				}
+				header, err := mail.ReadMessage(r)
+				if err != nil {
+					return err
+				}
+				if strings.Contains(decodeSubject(header.Header.Get("Subject")), filterSubject) {
+					matched = append(matched, msg.Uid)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		end = start
+		left -= n
 	}
-	chunks := slices.Chunk(allUID, 30)
-	total := len(allUID)
-	count := 0
-	for chunk := range chunks {
-		log.Printf("fetch (%d-%d) / %d ...", count, count+len(chunk), total)
-		mails = append(mails, fetchMatchedMail(c, chunk)...)
-		count += len(chunk)
+	var mails []string
+	cache := mailCache(cfg.Username, box.UidValidity)
+	var missing []uint32
+	for _, id := range matched {
+		if b, ok := cache.load(id); ok {
+			texts, err := mailTexts(b)
+			if err == nil {
+				mails = append(mails, texts...)
+				continue
+			}
+		}
+		missing = append(missing, id)
+	}
+	section := &imap.BodySectionName{Peek: true}
+	for batch := range slices.Chunk(missing, 30) {
+		err := fetch(c, batch, section.FetchItem(), func(msg *imap.Message) error {
+			r := msg.GetBody(section)
+			if r == nil {
+				return fmt.Errorf("missing body")
+			}
+			b, err := readSource(r)
+			if err != nil {
+				return err
+			}
+			texts, err := mailTexts(b)
+			if err != nil {
+				return err
+			}
+			cache.save(msg.Uid, b)
+			mails = append(mails, texts...)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	return mails, nil
 }
 
-func splitDays(days int, endTime time.Time, callback func(start, end time.Time, index int)) {
-	if days <= 0 {
-		fmt.Println("总天数必须大于0")
-		return
+// 每次都读完通道并检查命令结果，只重试未收到的 UID。
+func fetch(c mailbox, ids []uint32, item imap.FetchItem, consume func(*imap.Message) error) error {
+	pending := map[uint32]bool{}
+	for _, id := range ids {
+		pending[id] = true
 	}
-
-	totalDays := days
-	currentEnd := endTime
-	index := 0
-
-	// 循环拆分区间，直到总天数用完
-	for totalDays > 0 {
-		// 计算当前区间的天数（最后一个区间可能不足30天）
-		currentIntervalDays := maxSearchDays
-		if totalDays < maxSearchDays {
-			currentIntervalDays = totalDays
+	var last error
+	for attempt := 0; attempt < 3 && len(pending) > 0; attempt++ {
+		set := new(imap.SeqSet)
+		for id := range pending {
+			set.AddNum(id)
 		}
-
-		// 计算当前区间的开始时间（结束时间 - 当前区间天数）
-		currentStart := currentEnd.AddDate(0, 0, -currentIntervalDays)
-
-		// 执行回调，处理当前区间（如搜索该时间段的邮件）
-		callback(currentStart, currentEnd, index)
-
-		// 更新下一轮循环的参数
-		currentEnd = currentStart        // 下一个区间的结束时间 = 当前区间的开始时间
-		totalDays -= currentIntervalDays // 剩余未拆分的天数
-		index++
+		ch := make(chan *imap.Message, 10)
+		done := make(chan error, 1)
+		go func() { done <- c.UidFetch(set, []imap.FetchItem{imap.FetchUid, item}, ch) }()
+		for msg := range ch {
+			if msg == nil || !pending[msg.Uid] {
+				continue
+			}
+			if err := consume(msg); err != nil {
+				last = fmt.Errorf("UID %d: %w", msg.Uid, err)
+				continue
+			}
+			delete(pending, msg.Uid)
+		}
+		if err := <-done; err != nil {
+			if len(pending) == 0 {
+				return fmt.Errorf("IMAP FETCH: %w", err)
+			}
+			last = err
+		}
 	}
-}
-
-// 搜索时间范围 (Since, Since + 30)
-func searchTimeRage(c *client.Client, start, end time.Time) []uint32 {
-	filter := imap.NewSearchCriteria()
-	filter.Since = start
-	filter.Before = end
-	log.Printf("search by time %s ~ %s ...", filter.Since.Format("2006-01-02"), filter.Before.Format("2006-01-02"))
-	uidList, err := c.UidSearch(filter)
-	if err == nil {
-		uidList := searchSubject(c, filterSubject, uidList)
-		log.Printf("search by time %s ~ %s ... (%d)", filter.Since.Format("2006-01-02"), filter.Before.Format("2006-01-02"), len(uidList))
-		return uidList
+	if len(pending) > 0 {
+		if last == nil {
+			last = fmt.Errorf("server omitted messages")
+		}
+		return fmt.Errorf("IMAP FETCH missing %d UID(s): %w", len(pending), last)
 	}
 	return nil
 }
 
-func searchSubject(c *client.Client, filterSubject string, allUID []uint32) []uint32 {
-	uidSet := new(imap.SeqSet)
-	uidSet.AddNum(allUID...)
-
-	messages := make(chan *imap.Message, 10)
-	done := make(chan error, 1)
-	go func() {
-		done <- c.UidFetch(uidSet, []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope}, messages)
-	}()
-	var matchedUIDs []uint32
-	for msg := range messages {
-		subject := msg.Envelope.Subject
-		if strings.HasPrefix(subject, "=?GBK?B?") {
-			subject = strings.TrimPrefix(subject, "=?GBK?B?")
-			subject = strings.TrimSuffix(subject, "?=")
-			decoded, err := base64.StdEncoding.DecodeString(subject)
-			if err == nil {
-				reader := transform.NewReader(bytes.NewReader(decoded), simplifiedchinese.GBK.NewDecoder())
-				utf8Bytes, err := io.ReadAll(reader)
-				if err == nil {
-					subject = string(utf8Bytes)
-				}
-			}
-		} else if strings.HasPrefix(subject, "=?UTF-8?B?") {
-			subject = strings.TrimPrefix(subject, "=?UTF-8?B?")
-			subject = strings.TrimSuffix(subject, "?=")
-			decoded, err := base64.StdEncoding.DecodeString(subject)
-			if err == nil {
-				subject = string(decoded)
-			}
-		}
-		if strings.Contains(subject, filterSubject) {
-			matchedUIDs = append(matchedUIDs, msg.Uid)
-		}
-	}
-	return matchedUIDs
-}
-
-func fetchMatchedMail(c *client.Client, matchedUID []uint32) []string {
-	matchedSet := new(imap.SeqSet)
-	matchedSet.AddNum(matchedUID...)
-
-	section := &imap.BodySectionName{}
-	messages := make(chan *imap.Message, 10)
-	done := make(chan error, 1)
-	go func() {
-		done <- c.UidFetch(matchedSet, []imap.FetchItem{section.FetchItem()}, messages)
-	}()
-	mails := make([]string, 0)
-	for msg := range messages {
-		r := msg.GetBody(section)
-		if r == nil {
-			log.Println("Server didn't returned message body")
-			continue
-		}
-		mr, err := mail.ReadMessage(r)
-		if err != nil {
-			log.Printf("read email error: %s\n", err.Error())
-			continue
-		}
-		mediaType, params, _ := mime.ParseMediaType(mr.Header.Get("Content-Type"))
-		if strings.HasPrefix(mediaType, "multipart/") {
-			br := multipart.NewReader(mr.Body, params["boundary"])
-			for {
-				p, err := br.NextPart()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					log.Printf("email body parse error: %s\n", err.Error())
-					break
-				}
-
-				slurp, err := io.ReadAll(p)
-				if err != nil {
-					log.Printf("email body parse error: %s\n", err.Error())
-					break
-				}
-				var reader io.Reader
-				if p.Header.Get("Content-Type") == "text/html; charset=gbk" {
-					reader = transform.NewReader(bytes.NewReader(slurp), simplifiedchinese.GBK.NewDecoder())
-				} else if p.Header.Get("Content-Type") == "text/html; charset=utf-8" {
-					reader = bytes.NewReader(slurp)
-				}
-
-				doc, err := goquery.NewDocumentFromReader(reader)
-				if err != nil {
-					log.Printf("parse html error: %s\n", err.Error())
-					break
-				}
-				mails = append(mails, strings.Map(func(r rune) rune {
-					if r == ' ' || r == '\n' || r == '\t' || r == '\r' {
-						return -1 // 移除该字符
-					}
-					return r
-				}, doc.Text()))
-			}
-		}
-	}
-	return mails
+// 只读取主题，避免其他地址字段格式异常导致整条 ENVELOPE 无法解析。
+func subjectSection() *imap.BodySectionName {
+	return &imap.BodySectionName{Peek: true, BodyPartName: imap.BodyPartName{Specifier: imap.HeaderSpecifier, Fields: []string{"Subject"}}}
 }

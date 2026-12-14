@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -57,23 +58,7 @@ func main() {
 			_ = json.NewEncoder(w).Encode(failed(err.Error()))
 			return
 		}
-		var tickets []Ticket
-		for _, mail := range mails {
-			if len(mail) == 0 {
-				continue
-			}
-			ts, err := parse(mail)
-			if err != nil {
-				continue
-			} else {
-				tickets = append(tickets, ts...)
-			}
-		}
-		slices.SortFunc(tickets, func(a, b Ticket) int {
-			ta, _ := parseDepartDatetime(a.DepartDate, a.DepartTime)
-			tb, _ := parseDepartDatetime(b.DepartDate, b.DepartTime)
-			return tb.Compare(ta)
-		})
+		tickets := collectTickets(mails)
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(data(tickets))
 	})
@@ -100,4 +85,23 @@ func data(data interface{}) HttpResponse {
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
+}
+
+func collectTickets(mails []string) []Ticket {
+	tickets := make([]Ticket, 0)
+	seen := make(map[Ticket]bool)
+	for _, m := range mails {
+		ts, err := parse(m)
+		if err != nil {
+			continue
+		}
+		for _, t := range ts {
+			if !seen[t] {
+				seen[t] = true
+				tickets = append(tickets, t)
+			}
+		}
+	}
+	slices.SortStableFunc(tickets, func(a, b Ticket) int { return strings.Compare(b.DepartDate+b.DepartTime, a.DepartDate+a.DepartTime) })
+	return tickets
 }

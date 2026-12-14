@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -25,17 +26,20 @@ func Test_export(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	err = f.SaveAs("tickets.xlsx")
+	err = f.SaveAs(t.TempDir() + "/tickets.xlsx")
 	if err != nil {
 		t.Error(err)
 	}
 }
 
 func Test_exportAll(t *testing.T) {
+	if os.Getenv("RUN_MAIL_TESTS") != "1" {
+		t.Skip("set RUN_MAIL_TESTS=1 for live IMAP tests")
+	}
 	cfg := searchConfig{
 		Days:     365 * 7,
-		Password: "",
-		Username: "",
+		Password: os.Getenv("MAIL_PWD"),
+		Username: os.Getenv("MAIL_USER"),
 	}
 	mails, err := search(cfg)
 	if err != nil {
@@ -54,7 +58,7 @@ func Test_exportAll(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	err = f.SaveAs("tickets.xlsx")
+	err = f.SaveAs(t.TempDir() + "/tickets.xlsx")
 	if err != nil {
 		t.Error(err)
 	}
